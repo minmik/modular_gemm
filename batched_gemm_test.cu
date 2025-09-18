@@ -1,218 +1,12 @@
-// batched_gemm_mod_p.cu
-// Two CUDA kernels for batched GEMM with 32-bit integer inputs and modular
-// reduction Situation A (column-major with batch as fastest dim): each
-// thread-block processes multiple batches to get coalesced accesses. Situation
-// B (row-major): each thread-block processes a single batch (standard tiled
-// GEMM). Z[b,m,n] = sum_k X[b,m,k] * Y[b,n,k] (mod P)
-
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <type_traits>
 
-#define CHECK_CUDA(x)                                                \
-  do {                                                               \
-    cudaError_t err = (x);                                           \
-    if (err != cudaSuccess) {                                        \
-      fprintf(stderr, "CUDA error %s:%d: %s\\n", __FILE__, __LINE__, \
-              cudaGetErrorString(err));                              \
-      exit(1);                                                       \
-    }                                                                \
-  } while (0)
-
-// BlockDim = (WARP_TILE_M * WARP_TILE_N, NUM_WARPS_M, NUM_WARPS_N)
-
-// Each thread will handle (LOCAL_ITER_M_INNER, LOCAL_ITER_N_INNER) output at
-// once And repeat (LOCAL_ITER_M_OUTER, LOCAL_ITER_N_OUTER) times for the entire
-// tile
-
-template <typename T>
-struct DoubleT;
-
-// Specializations for standard integer types
-template <>
-struct DoubleT<std::int8_t> {
-  using type = std::int16_t;
-};
-template <>
-struct DoubleT<std::uint8_t> {
-  using type = std::uint16_t;
-};
-template <>
-struct DoubleT<std::int16_t> {
-  using type = std::int32_t;
-};
-template <>
-struct DoubleT<std::uint16_t> {
-  using type = std::uint32_t;
-};
-template <>
-struct DoubleT<std::int32_t> {
-  using type = std::int64_t;
-};
-template <>
-struct DoubleT<std::uint32_t> {
-  using type = std::uint64_t;
-};
-
-#if defined(__GNUC__) || defined(__clang__) || defined(__NVCC__) || \
-    defined(__CUDACC__)
-template <>
-struct DoubleT<std::int64_t> {
-  using type = __int128_t;
-};
-template <>
-struct DoubleT<std::uint64_t> {
-  using type = __uint128_t;
-};
-#else
-#error "No 128-bit integer type available"
-#endif
-
-template <typename DataT>
-inline __device__ void copy_128b(DataT *dst, const DataT *src) {
-  *reinterpret_cast<int4 *>(dst) = *reinterpret_cast<const int4 *>(src);
-}
-
-template <typename DataT>
-__forceinline__ __device__ void copy_async_128b(DataT *dst, const DataT *src) {
-#if defined(__CUDA_ARCH__)
-#if (__CUDA_ARCH__ >= 800)
-  size_t dst_cast = __cvta_generic_to_shared(dst);
-  asm("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
-      :
-      : "l"(dst_cast), "l"(src));
-#else
-#error "cp.async is not supported on this architecture"
-#endif
-#endif
-}
-
-// Stripped from CUTLASS
-
-__forceinline__ __device__ void cp_async_fence() {
-#if defined(__CUDA_ARCH__)
-#if (__CUDA_ARCH__ >= 800)
-  asm("cp.async.commit_group;\n" ::);
-#else
-#error "cp.async is not supported on this architecture"
-#endif
-#endif
-}
-
-/// Blocks until all but <N> previous cp.async.commit_group operations have
-/// committed.
-template <int N>
-__forceinline__ __device__ void cp_async_wait() {
-#if defined(__CUDA_ARCH__)
-#if (__CUDA_ARCH__ >= 800)
-  asm("cp.async.wait_group %0;\n" ::"n"(N));
-#else
-#error "cp.async is not supported on this architecture"
-#endif
-#endif
-}
-
-/// Blocks until all previous cp.async.commit_group operations have committed.
-template <>
-__forceinline__ __device__ void cp_async_wait<0>() {
-#if defined(__CUDA_ARCH__)
-#if (__CUDA_ARCH__ >= 800)
-  asm("cp.async.wait_all;\n" ::);
-#else
-#error "cp.async is not supported on this architecture"
-#endif
-#endif
-}
-
-template <typename AccumT, typename DataT, typename IdxT>
-inline __device__ void outer_product(AccumT *dst, IdxT dst_row_size,
-                                     const DataT *tX, const DataT *tY) {
-  constexpr IdxT iters = 16 / sizeof(DataT);
-#pragma unroll
-  for (IdxT j = 0; j < iters; j++) {
-#pragma unroll
-    for (IdxT i = 0; i < iters; i++) {
-      dst[i + j * dst_row_size] += (AccumT)tX[i] * (AccumT)tY[j];
-    }
-  }
-}
-
-template <typename DataT>
-inline __host__ __device__ DataT mulhi_general(DataT a, DataT b) {
-#if defined(__CUDA_ARCH__)
-  using CleanDataT = std::remove_reference_t<std::remove_cv_t<DataT>>;
-  if constexpr (std::is_same_v<CleanDataT, int32_t>) {
-    return __mulhi(a, b);
-  } else if constexpr (std::is_same_v<CleanDataT, uint32_t>) {
-    return __umulhi(a, b);
-  } else if constexpr (std::is_same_v<CleanDataT, int64_t>) {
-    return __mul64hi(a, b);
-  } else if constexpr (std::is_same_v<CleanDataT, uint64_t>) {
-    return __umul64hi(a, b);
-  } else {
-    using DoubleT = typename DoubleT<DataT>::type;
-    return (DataT)(((DoubleT)a * (DoubleT)b) >> (sizeof(DataT) * 8));
-  }
-#else
-  using DoubleT = typename DoubleT<DataT>::type;
-  return (DataT)(((DoubleT)a * (DoubleT)b) >> (sizeof(DataT) * 8));
-#endif
-}
-
-template <typename DataT>
-struct PrimeInfo {
-  static_assert(std::is_integral_v<DataT> && std::is_unsigned_v<DataT>,
-                "DataT must be an unsigned integer type");
-
-  using AccumT = typename DoubleT<DataT>::type;
-  static constexpr uint8_t bits = sizeof(DataT) * 8;
-
-  // For bits == 32,
-  DataT prime_;
-  // 2^r < prime < 2^{r + 1}
-  uint8_t r_;
-  // mu_ = ceil(2^{64 + r} / prime)
-  AccumT mu_;
-  // overflow_subtrahend_ = floor(2^63 / prime) * prime
-  AccumT overflow_subtrahend_;
-
-  static constexpr AccumT calc_mu(DataT prime, uint8_t r) {
-    AccumT hi = ((AccumT)1) << (bits + r);
-    // dividend = hi * 2^32 + 0
-    // using a schoolbook division to compute mu_
-    AccumT hi_quot = hi / prime;
-    AccumT hi_rem = hi - hi_quot * prime;
-    AccumT lo_quot = (hi_rem << bits) / prime;
-    return (hi_quot << bits) + lo_quot + 1;
-  }
-
-  constexpr PrimeInfo(DataT p)
-      : prime_(p),
-        r_{static_cast<uint8_t>(std::log2(static_cast<double>(p)))},
-        mu_{calc_mu(p,
-                    static_cast<uint8_t>(std::log2(static_cast<double>(p))))},
-        overflow_subtrahend_{((((AccumT)1) << (bits * 2 - 1)) / p) * p} {}
-
-  inline __host__ __device__ DataT reduce(AccumT x) const {
-    // Barrett reduction without correction
-    // When, 2^r < q < 2^{r+1}, we set mu = ceil(2^{64 + r} / prime)
-    // Then, for any x < 2^{64 + r} / q
-    // The following reduction produces x mod q
-    // Note that x < 2^{}
-    return x - (mulhi_general<AccumT>(x, mu_) >> r_) * prime_;
-  }
-
-  inline __host__ __device__ AccumT prevent_overflow(AccumT x) const {
-    AccumT mask = -(x >> (bits * 2 - 1));
-    return x - (overflow_subtrahend_ & mask);
-  }
-};
+#include "cuda_intrinsic.cuh"
 
 template <typename IdxT>
 inline __device__ IdxT smem_swizzle(IdxT idx) {
@@ -287,7 +81,7 @@ __global__ void gemm_batched(const DataT *__restrict__ X,
   // Their product would be smaller than 2^58, allowing for upto 2^5 = 32
   // accumulations In practice, we just set TILE_K <= 32 and perform modular
   // reduction for each K iter
-  using AccumT = typename DoubleT<DataT>::type;
+  using AccumT = make_double_t<DataT>;
 
   // acc(b, m, n) ->
   // b + m * COPY_GRANULARITY + n * (LOCAL_ITER_M * COPY_GRANULARITY)
@@ -401,11 +195,11 @@ __global__ void gemm_batched(const DataT *__restrict__ X,
 
 template <typename DataT = uint32_t, typename IdxT = uint32_t>
 void host_gemm_batched(const DataT *X, const DataT *Y, DataT *Z, IdxT B, IdxT M,
-                     IdxT N, IdxT K, PrimeInfo<DataT> prinfo) {
+                       IdxT N, IdxT K, PrimeInfo<DataT> prinfo) {
   // X (DB):     B x M x K (b, m, k) -> b + m * B + k * (M * B)
   // Y (query):  B x N x K (b, n, k) -> b + n * B + k * (N * B)
   // Z (result): B x M x N (b, m, n) -> b + m * B + n * (M * B)
-  using AccumT = typename DoubleT<DataT>::type;
+  using AccumT = make_double_t<DataT>;
   size_t MB = static_cast<size_t>(M * B);
   size_t NB = static_cast<size_t>(N * B);
 
@@ -434,10 +228,10 @@ int main(int argc, char **argv) {
   using DataT = uint32_t;
   using IdxT = uint32_t;
 
-  IdxT B = argc > 1 ? atoi(argv[1]) : 128;
-  IdxT M = argc > 2 ? atoi(argv[2]) : 128;
-  IdxT N = argc > 3 ? atoi(argv[3]) : 128;
-  IdxT K = argc > 4 ? atoi(argv[4]) : 128;
+  IdxT B = argc > 1 ? atoi(argv[1]) : 32;
+  IdxT M = argc > 2 ? atoi(argv[2]) : 256;
+  IdxT N = argc > 3 ? atoi(argv[3]) : 256;
+  IdxT K = argc > 4 ? atoi(argv[4]) : 256;
   int test_iters = argc > 5 ? atoi(argv[5]) : 100;
 
   DataT prime = 268042241;  // roughly 2^27.998
@@ -529,21 +323,13 @@ int main(int argc, char **argv) {
   }
 
   if (test_iters >= 1) {
-    cudaEvent_t evStart, evStop;
-    CHECK_CUDA(cudaEventCreate(&evStart));
-    CHECK_CUDA(cudaEventCreate(&evStop));
-
-    CHECK_CUDA(cudaEventRecord(evStart));
+    CUDATimer timer;
+    timer.start();
     for (int i = 0; i < test_iters; i++) {
       gemm_batched<DataT, IdxT>
           <<<grid, block, smem_size>>>(dX, dY, dZ, B, M, N, K, prinfo);
     }
-    CHECK_CUDA(cudaEventRecord(evStop));
-    CHECK_CUDA(cudaEventSynchronize(evStop));
-    float elapsed;
-    CHECK_CUDA(cudaEventElapsedTime(&elapsed, evStart, evStop));
-    CHECK_CUDA(cudaEventDestroy(evStart));
-    CHECK_CUDA(cudaEventDestroy(evStop));
+    float elapsed = timer.stop_and_record();
 
     float avg_ms = elapsed / test_iters;
     float avg_gflops = ((float)B) * ((float)M) * ((float)N) * ((float)K) *
